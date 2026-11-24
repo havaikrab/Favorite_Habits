@@ -1,0 +1,6 @@
+# Настройки редактора: PyCharm читает этот файл сам, VS Code - через расширение EditorConfig.
+root = true
+
+[*]
+end_of_line = lf
+charset = utf-8
