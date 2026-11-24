@@ -17,7 +17,7 @@ from .services import (
     get_next_with_times_in_week,
     prepare_events,
 )
-from .tasks import execute_tg_messages_sending
+from .tasks import execute_tg_messages_sending, scheduled_prepare_events
 
 
 class HabitTestCase(APITestCase):
@@ -453,3 +453,15 @@ class EventsPipelineTestCase(APITestCase):
             execute_tg_messages_sending()
             execute_tg_messages_sending()
         self.assertEqual(send.call_args_list, [mock.call(self.chat_id, "first"), mock.call(self.chat_id, "second")])
+
+    def test_webhook_is_set_after_events_preparation(self) -> None:
+        """Тест того, что передача адреса вебхука выполняется после подготовки событий"""
+
+        calls = mock.Mock()
+        with (
+            mock.patch("habits.tasks.USE_TELEGRAM_INTEGRATION", True),
+            mock.patch("habits.tasks.prepare_events", calls.prepare_events),
+            mock.patch("habits.tasks.set_tg_webhook", calls.set_tg_webhook),
+        ):
+            scheduled_prepare_events()
+        self.assertEqual([c[0] for c in calls.mock_calls], ["prepare_events", "set_tg_webhook"])

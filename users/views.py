@@ -1,10 +1,13 @@
+import hmac
 from typing import Any, Sequence
 
+from django.conf import settings
 from django.db.models import QuerySet
 from django.utils.decorators import method_decorator
+from drf_spectacular.types import OpenApiTypes
 from drf_spectacular.utils import OpenApiResponse, extend_schema, extend_schema_view
-from mypy.util import json_loads
 from rest_framework import status
+from rest_framework.exceptions import PermissionDenied
 from rest_framework.generics import CreateAPIView
 from rest_framework.permissions import AllowAny, IsAuthenticated
 from rest_framework.request import Request
@@ -50,9 +53,13 @@ class CustomUserRegisterAPIView(CreateAPIView):
 Данный контроллер не предназначен для взаимодействия с пользователем.
 На данном этапе разработки, контроллер предназначен для автоматического заполнения поля tg_chat_id
 у объекта пользователя. После получения данного идентификатора телеграм-бот начнет отправлять пользователю уведомления
-о наступлении запланированных событий.""",
+о наступлении запланированных событий.
+Если в настройках указан TG_WEBHOOK_SECRET, запрос должен содержать заголовок X-Telegram-Bot-Api-Secret-Token
+с тем же значением, иначе будет возвращена ошибка со статус-кодом 403.""",
+        request=OpenApiTypes.OBJECT,
         responses={
             200: OpenApiResponse(description='Возвращается "пустой" объект response.'),
+            403: OpenApiResponse(description="Неверный секретный токен вебхука."),
         },
     ),
 )
@@ -65,8 +72,12 @@ class TGChatWebhookAPIView(APIView):
     def post(self, request: Request, *args: Any, **kwargs: Any) -> Response:
         """Получение из тела запроса ID чата с пользователем и сохранение его в БД"""
 
-        data = json_loads(request.body)
-        tg_message_handler(data)
+        secret = settings.TG_WEBHOOK_SECRET
+        if secret:
+            received = request.headers.get("X-Telegram-Bot-Api-Secret-Token", "")
+            if not hmac.compare_digest(received.encode(), secret.encode()):
+                raise PermissionDenied("Неверный секретный токен вебхука")
+        tg_message_handler(request.data)
         return Response(status=status.HTTP_200_OK)
 
 

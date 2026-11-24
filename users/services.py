@@ -1,8 +1,10 @@
+import hashlib
 import logging
 import secrets
 from typing import Any
 
 import requests
+from django.core.cache import cache
 from django.core.exceptions import ObjectDoesNotExist
 from django.core.mail import send_mail
 
@@ -10,6 +12,7 @@ from config.settings import (
     EMAIL_HOST_USER,
     TG_BOT_ACCESS,
     TG_BOT_LINK_HEAD,
+    TG_WEBHOOK_SECRET,
     WEBHOOK_PATH,
 )
 from users.models import CustomUser
@@ -18,17 +21,44 @@ logger = logging.getLogger(__name__)
 
 GREETING = "Привет! Я твой бот-помощник, буду напоминать тебе о твоих привычках."
 
+# Ключ кеша, по которому запоминается, что адрес вебхука уже передан в API Telegram, и срок хранения в секундах
+WEBHOOK_FLAG_KEY = "tg_webhook_is_set"
+WEBHOOK_FLAG_TTL = 3600
 
-def set_tg_webhook() -> Any:
-    """Передает в API телеграма адрес и токен для взаимодействия с приложением"""
+TG_API_TIMEOUT = 10
 
+
+def hide_tg_token(text: str) -> str:
+    """Скрывает ключ доступа бота в тексте, например, в сообщении об ошибке, содержащем url запроса"""
+
+    if TG_BOT_ACCESS:
+        return text.replace(TG_BOT_ACCESS, "_key_was_hidden_see_env_file")
+    return text
+
+
+def set_tg_webhook() -> None:
+    """Передает в API телеграма адрес и секретный токен для взаимодействия с приложением.
+    После успешной передачи факт запоминается в кеше, и пока не истек срок хранения или не изменились
+    параметры вебхука, повторные запросы к API телеграма не выполняются."""
+
+    signature = hashlib.sha256(f"{WEBHOOK_PATH}\n{TG_WEBHOOK_SECRET}".encode()).hexdigest()
+    if cache.get(WEBHOOK_FLAG_KEY) == signature:
+        return
+    url = f"https://api.telegram.org/bot{TG_BOT_ACCESS}/setWebhook"
+    payload = {"url": WEBHOOK_PATH}
+    if TG_WEBHOOK_SECRET:
+        payload["secret_token"] = TG_WEBHOOK_SECRET
     try:
-        url = f"https://api.telegram.org/bot{TG_BOT_ACCESS}/setWebhook?url={WEBHOOK_PATH}"
-        response = requests.get(url)
-        logger.warning("Статус соединения с API Telegram: %s", response.status_code)
+        response = requests.post(url, json=payload, timeout=TG_API_TIMEOUT)
     except Exception as exc:
-        log_msg = str(exc).replace(TG_BOT_ACCESS, "_key_was_hidden_see_evn_file")
+        log_msg = hide_tg_token(str(exc))
         logger.error("Ошибка при попытке передать в API Telegram адрес для обратной связи: %s.", log_msg)
+        return
+    if response.ok:
+        cache.set(WEBHOOK_FLAG_KEY, signature, WEBHOOK_FLAG_TTL)
+        logger.info("Адрес для обратной связи передан в API Telegram")
+    else:
+        logger.error("API Telegram не принял адрес для обратной связи, статус ответа: %s", response.status_code)
 
 
 def send_tg_bot_link(user: CustomUser, secret: str) -> None:
@@ -58,9 +88,10 @@ def send_telegram_message(chat_id: int, message: str) -> None:
     url = f"https://api.telegram.org/bot{TG_BOT_ACCESS}/sendMessage"
     payload = {"chat_id": chat_id, "text": message}
     try:
-        requests.post(url, json=payload, timeout=10)  # type: ignore
+        requests.post(url, json=payload, timeout=TG_API_TIMEOUT)  # type: ignore
     except Exception as exc:
-        logger.error("Ошибка при отправке сообщения через api.telegram: %r.", exc)
+        # Текст исключения requests может содержать url запроса, а значит и ключ доступа бота
+        logger.error("Ошибка при отправке сообщения через api.telegram: %s.", hide_tg_token(repr(exc)))
 
 
 def complete_registration(user: CustomUser) -> None:
@@ -91,15 +122,22 @@ def try_add_telegram_chat_id(chat_id: int, message: str) -> None:
         send_telegram_message(chat_id, respond)
 
 
-def tg_message_handler(data: dict) -> None:
-    """Обрабатывает телеграм-сообщения от пользователя"""
+def tg_message_handler(data: Any) -> None:
+    """Обрабатывает телеграм-сообщения от пользователя.
+    Данные приходят извне, поэтому их структура не предполагается заранее: все, что не является
+    текстовым сообщением в чате (стикеры, фото, правки сообщений и т.п.), молча игнорируется."""
 
-    data_message = data.get("message", None)
-    if data_message:
-        chat_id = data["message"]["chat"]["id"]
-        message = data["message"]["text"]
-        if "/start " in message:
-            return try_add_telegram_chat_id(chat_id, message)
-        elif message == "/start":
-            respond = GREETING
-            send_telegram_message(chat_id, respond)
+    if not isinstance(data, dict):
+        return
+    message = data.get("message")
+    if not isinstance(message, dict):
+        return
+    chat = message.get("chat")
+    chat_id = chat.get("id") if isinstance(chat, dict) else None
+    text = message.get("text")
+    if not isinstance(chat_id, int) or not isinstance(text, str):
+        return
+    if text.startswith("/start "):
+        try_add_telegram_chat_id(chat_id, text)
+    elif text == "/start":
+        send_telegram_message(chat_id, GREETING)

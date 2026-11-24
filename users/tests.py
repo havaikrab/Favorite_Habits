@@ -1,6 +1,12 @@
+import logging
+from unittest import mock
+
+from django.core.cache import cache
+from django.test import override_settings
 from rest_framework import status
 from rest_framework.test import APITestCase
 
+from . import services
 from .models import CustomUser
 
 
@@ -102,3 +108,148 @@ class CustomUserTestCase(APITestCase):
         self.assertEqual(
             data, {"username": "user_5", "email": "user_5@mail.py", "first_name": "Arnold", "last_name": "Petrov"}
         )
+
+
+class TelegramWebhookTestCase(APITestCase):
+    """Группа тестов для обработчика вебхука телеграма"""
+
+    fixtures = ["customuser_fixture.json"]
+    url = "/users/webhook/"
+    secret_header = "HTTP_X_TELEGRAM_BOT_API_SECRET_TOKEN"
+
+    def setUp(self) -> None:
+        """Подготовка пользователя, ожидающего подключения к телеграм-чату"""
+
+        self.user = CustomUser.objects.get(email="user_1@mail.py")
+        self.user.tg_secret = "abcdefghijklmnop"
+        self.user.save()
+        patcher = mock.patch("users.services.send_telegram_message")
+        self.send = patcher.start()
+        self.addCleanup(patcher.stop)
+
+    @staticmethod
+    def update(text: str, chat_id: int = 777) -> dict:
+        """Формирует тело запроса вебхука с текстовым сообщением"""
+
+        return {"message": {"chat": {"id": chat_id}, "text": text}}
+
+    def test_start_with_secret_saves_chat_id(self) -> None:
+        """Тест привязки телеграм-чата к пользователю по секретному ключу"""
+
+        response = self.client.post(self.url, self.update("/start abcdefghijklmnop"), format="json")
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.user.refresh_from_db()
+        self.assertEqual(self.user.tg_chat_id, 777)
+        self.send.assert_called_once_with(777, services.GREETING)
+
+    def test_plain_start_greets(self) -> None:
+        """Тест приветствия в ответ на команду /start без ключа"""
+
+        response = self.client.post(self.url, self.update("/start"), format="json")
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.send.assert_called_once_with(777, services.GREETING)
+
+    def test_unexpected_payloads_are_ignored(self) -> None:
+        """Тест того, что сообщения без текста и данные неожиданной структуры не вызывают ошибок"""
+
+        payloads: list = [
+            {"message": {"chat": {"id": 777}, "sticker": {"file_id": "x"}}},
+            {"message": {"chat": {"id": 777}, "text": None}},
+            {"message": {"text": "/start"}},
+            {"message": {"chat": 5, "text": "/start"}},
+            {"message": "text"},
+            {"edited_message": {"chat": {"id": 777}, "text": "/start"}},
+            {},
+            [],
+        ]
+        for payload in payloads:
+            with self.subTest(payload=payload):
+                response = self.client.post(self.url, payload, format="json")
+                self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.send.assert_not_called()
+
+    @override_settings(TG_WEBHOOK_SECRET="top_secret-1")
+    def test_secret_token_is_checked(self) -> None:
+        """Тест проверки секретного токена вебхука"""
+
+        data = self.update("/start abcdefghijklmnop")
+        for headers in ({}, {self.secret_header: "wrong"}, {self.secret_header: "тайна"}):
+            with self.subTest(headers=headers):
+                response = self.client.post(self.url, data, format="json", **headers)
+                self.assertEqual(response.status_code, status.HTTP_403_FORBIDDEN)
+        self.user.refresh_from_db()
+        self.assertIsNone(self.user.tg_chat_id)
+        response = self.client.post(self.url, data, format="json", **{self.secret_header: "top_secret-1"})
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.user.refresh_from_db()
+        self.assertEqual(self.user.tg_chat_id, 777)
+
+
+class TelegramServicesTestCase(APITestCase):
+    """Группа тестов для функций обращения к API телеграма"""
+
+    TOKEN = "123456:SECRET_BOT_TOKEN"
+
+    def setUp(self) -> None:
+        """Очистка признака установки вебхука и подмена ключа доступа бота"""
+
+        cache.delete(services.WEBHOOK_FLAG_KEY)
+        self.addCleanup(cache.delete, services.WEBHOOK_FLAG_KEY)
+        patcher = mock.patch.multiple(
+            services, TG_BOT_ACCESS=self.TOKEN, TG_WEBHOOK_SECRET="hook_secret", WEBHOOK_PATH="https://site/hook/"
+        )
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_set_webhook_sends_secret_with_timeout_and_runs_once(self) -> None:
+        """Тест передачи адреса и секрета вебхука с таймаутом и отсутствия повторных запросов"""
+
+        with mock.patch("users.services.requests.post", return_value=mock.Mock(ok=True)) as post:
+            services.set_tg_webhook()
+            services.set_tg_webhook()
+        post.assert_called_once_with(
+            f"https://api.telegram.org/bot{self.TOKEN}/setWebhook",
+            json={"url": "https://site/hook/", "secret_token": "hook_secret"},
+            timeout=services.TG_API_TIMEOUT,
+        )
+
+    def test_set_webhook_repeats_after_settings_change(self) -> None:
+        """Тест повторной передачи вебхука при изменении его параметров"""
+
+        with mock.patch("users.services.requests.post", return_value=mock.Mock(ok=True)) as post:
+            services.set_tg_webhook()
+            with mock.patch.object(services, "WEBHOOK_PATH", "https://other-site/hook/"):
+                services.set_tg_webhook()
+        self.assertEqual(post.call_count, 2)
+
+    def test_set_webhook_failure_is_retried_and_token_hidden(self) -> None:
+        """Тест повторной попытки после неудачи и отсутствия ключа бота в логах"""
+
+        error = ConnectionError(f"Max retries exceeded with url: /bot{self.TOKEN}/setWebhook")
+        with mock.patch("users.services.requests.post", side_effect=error) as post:
+            with self.assertLogs("users.services", level=logging.ERROR) as logs:
+                services.set_tg_webhook()
+                services.set_tg_webhook()
+        self.assertEqual(post.call_count, 2)
+        self.assertNotIn(self.TOKEN, "".join(logs.output))
+        with mock.patch("users.services.requests.post", return_value=mock.Mock(ok=False, status_code=401)) as post:
+            with self.assertLogs("users.services", level=logging.ERROR):
+                services.set_tg_webhook()
+                services.set_tg_webhook()
+        self.assertEqual(post.call_count, 2)
+
+    def test_send_message_error_hides_token(self) -> None:
+        """Тест отсутствия ключа бота в логе ошибки отправки сообщения"""
+
+        error = ConnectionError(f"Max retries exceeded with url: /bot{self.TOKEN}/sendMessage")
+        with mock.patch("users.services.requests.post", side_effect=error):
+            with self.assertLogs("users.services", level=logging.ERROR) as logs:
+                services.send_telegram_message(1, "text")
+        self.assertNotIn(self.TOKEN, "".join(logs.output))
+        self.assertIn("_key_was_hidden_see_env_file", "".join(logs.output))
+
+    def test_hide_token_with_empty_token(self) -> None:
+        """Тест того, что при пустом ключе бота текст ошибки не искажается"""
+
+        with mock.patch.object(services, "TG_BOT_ACCESS", ""):
+            self.assertEqual(services.hide_tg_token("some error"), "some error")
