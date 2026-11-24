@@ -8,6 +8,10 @@ from users.services import send_telegram_message, set_tg_webhook
 
 from .services import prepare_events
 
+# Сколько секунд назад могло быть запланировано сообщение, которое еще можно отправить,
+# если задача отправки запустилась с опозданием
+LATE_SENDING_TOLERANCE = 5
+
 
 @shared_task
 def scheduled_prepare_events() -> None:
@@ -21,12 +25,18 @@ def scheduled_prepare_events() -> None:
 
 @shared_task
 def execute_tg_messages_sending() -> None:
-    """Задача по расписанию. Выполняет отправку сообщений пользователям через API-telegram"""
+    """Задача по расписанию. Выполняет отправку сообщений пользователям через API-telegram.
+    Обрабатываются сообщения, запланированные на текущую секунду и на несколько предыдущих, поэтому
+    задержка запуска задачи не приводит к потере сообщений. Забранный из кеша набор сообщений удаляется,
+    что исключает повторную отправку при пересекающихся запусках."""
 
     if USE_TELEGRAM_INTEGRATION:
         now_stamp = int(time())
-        key = f"messages_at_{now_stamp}"
-        messages = cache.get(key)
-        if isinstance(messages, dict):
-            for k, v in messages.items():
-                send_telegram_message(k, v)
+        keys = [f"messages_at_{stamp}" for stamp in range(now_stamp - LATE_SENDING_TOLERANCE, now_stamp + 1)]
+        for key, messages in cache.get_many(keys).items():
+            # Удалить ключ удается только одному из параллельно работающих исполнителей
+            if not isinstance(messages, dict) or not cache.delete(key):
+                continue
+            for chat_id, texts in messages.items():
+                for text in texts:
+                    send_telegram_message(chat_id, text)

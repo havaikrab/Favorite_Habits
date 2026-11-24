@@ -1,6 +1,8 @@
 import json
-from datetime import datetime
+from datetime import datetime, timezone
+from unittest import mock
 
+from django.core.cache import cache
 from freezegun import freeze_time
 from rest_framework import status
 from rest_framework.test import APITestCase
@@ -8,7 +10,14 @@ from rest_framework.test import APITestCase
 from users.models import CustomUser
 
 from .models import Habit, Schedule
-from .services import prepare_events
+from .services import (
+    create_message,
+    get_next_with_constant_interval,
+    get_next_with_times_in_month,
+    get_next_with_times_in_week,
+    prepare_events,
+)
+from .tasks import execute_tg_messages_sending
 
 
 class HabitTestCase(APITestCase):
@@ -280,3 +289,167 @@ class ServiceFuncsTestCase(APITestCase):
             datetime.fromtimestamp(schedule_2.next_event, tz=freezed_time_obj.tzinfo)
         )
         self.assertEqual(next_event_date_2, "2026-07-20T09:00:01+05:00")
+
+
+class NextEventAfterTestCase(APITestCase):
+    """Группа тестов расчета следующего события относительно заданной метки времени"""
+
+    @staticmethod
+    def stamp(date: str) -> int:
+        """Преобразует ISO-строку в метку времени"""
+
+        return int(datetime.fromisoformat(date).timestamp())
+
+    def test_constant_interval_after(self) -> None:
+        """Тест расчета следующего события строго после указанной метки для constant_interval"""
+
+        start_at = "2026-07-01T00:00:00+00:00"
+        event = self.stamp("2026-07-20T10:00:00+00:00")
+        self.assertEqual(get_next_with_constant_interval(start_at, 60, after=event), event + 3600)
+        self.assertEqual(get_next_with_constant_interval(start_at, 60, after=event - 1), event)
+        self.assertEqual(get_next_with_constant_interval(start_at, 60, after=event + 1), event + 3600)
+
+    def test_times_in_week_after(self) -> None:
+        """Тест расчета следующего события строго после указанной метки для times_in_week"""
+
+        start_at = "2026-07-20T00:00:00+00:00"  # понедельник
+        monday = self.stamp(start_at)
+        minutes = [1000, 2000]
+        self.assertEqual(get_next_with_times_in_week(start_at, minutes, after=monday + 1000 * 60), monday + 2000 * 60)
+        self.assertEqual(
+            get_next_with_times_in_week(start_at, minutes, after=monday + 2000 * 60), monday + 604800 + 1000 * 60
+        )
+
+    def test_times_in_month_after(self) -> None:
+        """Тест расчета следующего события строго после указанной метки для times_in_month"""
+
+        start_at = "2026-07-01T00:00:00+00:00"
+        minutes = [2000, 12000, 21000, 30000, 38000, 43600]
+        july = self.stamp(start_at)
+        august = self.stamp("2026-08-01T00:00:00+00:00")
+        self.assertEqual(get_next_with_times_in_month(start_at, minutes, after=july + 2000 * 60), july + 12000 * 60)
+        self.assertEqual(get_next_with_times_in_month(start_at, minutes, after=july + 43600 * 60), august + 2000 * 60)
+
+
+class EventsPipelineTestCase(APITestCase):
+    """Группа тестов подготовки и отправки сообщений о наступлении событий"""
+
+    fixtures = ["customuser_fixture.json"]
+    NOW = "2026-07-20T07:06:33+05:00"
+
+    def setUp(self) -> None:
+        """Подготовка пользователя с подключенным телеграм-чатом"""
+
+        self.user = CustomUser.objects.get(email="user_2@mail.py")
+        self.chat_id = self.user.tg_chat_id
+        self.now_stamp = int(datetime.fromisoformat(self.NOW).timestamp())
+        self.event_stamp = self.now_stamp + 10
+        self.key = f"messages_at_{self.event_stamp}"
+        self.addCleanup(cache.delete, self.key)
+
+    def make_schedule(self, habit: Habit, next_event: int | None = None, **kwargs: object) -> Schedule:
+        """Создает ежечасное расписание для привычки"""
+
+        fields: dict = {
+            "name": f"schedule for {habit.action}",
+            "habit": habit,
+            "type": "constant_interval",
+            "constant_interval": 60,
+            # Начало отсчета совпадает с событием, поэтому следующее событие наступает ровно через час
+            "start_at": datetime.fromtimestamp(self.event_stamp, tz=timezone.utc).isoformat(),
+            "next_event": next_event or self.event_stamp,
+        }
+        fields.update(kwargs)
+        return Schedule.objects.create(**fields)
+
+    def make_habit(self, action: str, **kwargs: object) -> Habit:
+        """Создает полезную привычку с вознаграждением"""
+
+        fields: dict = {
+            "owner": self.user,
+            "place": "place",
+            "action": action,
+            "reward": "reward",
+            "time_needed": 60,
+        }
+        fields.update(kwargs)
+        return Habit.objects.create(**fields)
+
+    def test_message_without_related_habit(self) -> None:
+        """Тест формирования сообщения для привычки, у которой удалена связанная привычка"""
+
+        pleasant = self.make_habit("pleasant", is_pleasant=True, reward=None)
+        habit = self.make_habit("useful", reward=None, related_habit=pleasant)
+        pleasant.delete()
+        habit.refresh_from_db()
+        self.assertIsNone(habit.related_habit)
+        self.assertEqual(create_message(habit), 'Пора отправиться в "place" и сделать "useful"!')
+
+    @freeze_time(NOW)
+    def test_prepare_events_queues_message_and_moves_next_event(self) -> None:
+        """Тест постановки сообщения в очередь и сдвига следующего события без ожидания в задаче"""
+
+        schedule = self.make_schedule(self.make_habit("run"))
+        with mock.patch("time.sleep") as sleep:
+            prepare_events()
+        sleep.assert_not_called()
+        message = 'Пора отправиться в "place" и сделать "run"! Не забудь про награду "reward"!'
+        self.assertEqual(cache.get(self.key), {self.chat_id: [message]})
+        schedule.refresh_from_db()
+        self.assertEqual(schedule.next_event, self.event_stamp + 3600)
+        # Повторный запуск не должен приводить к повторной постановке сообщения в очередь
+        cache.delete(self.key)
+        prepare_events()
+        self.assertIsNone(cache.get(self.key))
+
+    @freeze_time(NOW)
+    def test_prepare_events_keeps_all_messages_of_one_user(self) -> None:
+        """Тест сохранения сообщений нескольких привычек пользователя, запланированных на одну секунду"""
+
+        self.make_schedule(self.make_habit("run"))
+        self.make_schedule(self.make_habit("read"))
+        prepare_events()
+        self.assertEqual(len(cache.get(self.key)[self.chat_id]), 2)
+
+    @freeze_time(NOW)
+    def test_prepare_events_repeated_event_is_not_duplicated(self) -> None:
+        """Тест того, что повторная обработка того же события (например, после сбоя записи в БД)
+        не приводит к дублированию сообщения"""
+
+        schedule = self.make_schedule(self.make_habit("run"))
+        prepare_events()
+        # Имитация сбоя: next_event в БД остался прежним, и событие будет обработано повторно
+        Schedule.objects.filter(pk=schedule.pk).update(next_event=self.event_stamp)
+        prepare_events()
+        self.assertEqual(len(cache.get(self.key)[self.chat_id]), 1)
+
+    @freeze_time(NOW)
+    def test_prepare_events_skips_broken_schedule(self) -> None:
+        """Тест того, что ошибка в одном расписании не мешает обработке остальных"""
+
+        broken = self.make_schedule(self.make_habit("broken"), type="unknown_type")
+        valid = self.make_schedule(self.make_habit("valid"))
+        with self.assertLogs("habits.services", level="ERROR"):
+            prepare_events()
+        self.assertEqual(len(cache.get(self.key)[self.chat_id]), 1)
+        broken.refresh_from_db()
+        valid.refresh_from_db()
+        self.assertEqual(broken.next_event, self.event_stamp)
+        self.assertEqual(valid.next_event, self.event_stamp + 3600)
+
+    def test_sending_late_messages_once(self) -> None:
+        """Тест отправки сообщений при опоздании задачи в пределах допуска и отсутствия повторной отправки"""
+
+        late_key = f"messages_at_{self.now_stamp - 2}"
+        too_late_key = f"messages_at_{self.now_stamp - 6}"
+        self.addCleanup(cache.delete_many, [late_key, too_late_key])
+        cache.set(late_key, {self.chat_id: ["first", "second"]}, 60)
+        cache.set(too_late_key, {self.chat_id: ["expired"]}, 60)
+        with (
+            mock.patch("habits.tasks.time", return_value=self.now_stamp),
+            mock.patch("habits.tasks.USE_TELEGRAM_INTEGRATION", True),
+            mock.patch("habits.tasks.send_telegram_message") as send,
+        ):
+            execute_tg_messages_sending()
+            execute_tg_messages_sending()
+        self.assertEqual(send.call_args_list, [mock.call(self.chat_id, "first"), mock.call(self.chat_id, "second")])
