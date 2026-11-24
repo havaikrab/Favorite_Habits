@@ -1,5 +1,6 @@
 from typing import Any, Sequence
 
+from django.db.models import QuerySet
 from django.utils.decorators import method_decorator
 from drf_spectacular.utils import OpenApiResponse, extend_schema, extend_schema_view
 from mypy.util import json_loads
@@ -79,17 +80,19 @@ class TGChatWebhookAPIView(APIView):
 """,
     ),
     list=extend_schema(
-        summary="Отображение списка аккаунтов с пагинацией и фильтрацией",
+        summary="Отображение собственного аккаунта в виде списка",
         description="""
 Необходима авторизация.
-Авторизованному пользователю отображается список всех аккаунтов зарегистрированных пользователей.
+Авторизованному пользователю отображается только его собственный аккаунт.
+Персональные данные других пользователей недоступны.
 """,
     ),
     retrieve=extend_schema(
         summary="Отображение деталей аккаунта",
         description="""
 Необходима авторизация.
-Авторизованному пользователю отображается вся имеющаяся информация об объекте без ограничений.
+Авторизованному пользователю отображается вся имеющаяся информация о его собственном аккаунте.
+При обращении к аккаунту другого пользователя возвращается ошибка со статус-кодом 404.
 """,
     ),
     update=extend_schema(
@@ -118,6 +121,12 @@ class CustomUserViewSet(ModelViewSet):
     queryset = CustomUser.objects.all()
     serializer_class = CustomUserSerializer
     http_method_names = ["get", "put", "patch", "delete"]
+
+    def get_queryset(self) -> QuerySet:
+        """Разрешение для работы только с собственным аккаунтом пользователя,
+        персональные данные других пользователей недоступны"""
+
+        return super().get_queryset().filter(pk=self.request.user.pk)
 
     def get_permissions(self) -> Sequence:
         """Указание необходимых разрешений для соответствующих действий контроллера"""

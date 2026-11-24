@@ -70,7 +70,7 @@ class CustomUserTestCase(APITestCase):
         self.client.force_authenticate(user=self.user)
 
     def test_getting_users_list(self) -> None:
-        """Тест запроса на получение списка всех зарегистрированных пользователей"""
+        """Тест запроса на получение списка пользователей: отображается только собственный аккаунт"""
 
         url = "/users/"
         response = self.client.get(url)
@@ -78,14 +78,19 @@ class CustomUserTestCase(APITestCase):
         self.assertEqual(response.status_code, status.HTTP_200_OK)
         self.assertEqual(
             data,
-            [
-                {"username": "user_1", "email": "user_1@mail.py", "first_name": "Anton", "last_name": "Chekhov"},
-                {"username": "user_2", "email": "user_2@mail.py", "first_name": "Fedor", "last_name": "Dostoevsky"},
-                {"username": "user_3", "email": "user_3@mail.py", "first_name": "Mike", "last_name": "Lomonosov"},
-                {"username": "user_4", "email": "user_4@mail.py", "first_name": "Alexandre", "last_name": "Dumas"},
-                {"username": "user_5", "email": "user_5@mail.py", "first_name": "Petr", "last_name": "Petrov"},
-            ],
+            [{"username": "user_5", "email": "user_5@mail.py", "first_name": "Petr", "last_name": "Petrov"}],
         )
+
+    def test_getting_other_user_is_not_found(self) -> None:
+        """Тест запроса на получение, изменение и удаление аккаунта другого пользователя"""
+
+        other_user = CustomUser.objects.get(email="user_1@mail.py")
+        url = f"/users/{other_user.pk}/"
+        self.assertEqual(self.client.get(url).status_code, status.HTTP_404_NOT_FOUND)
+        self.assertEqual(self.client.patch(url, data={"first_name": "Arnold"}).status_code, status.HTTP_404_NOT_FOUND)
+        self.assertEqual(self.client.delete(url).status_code, status.HTTP_404_NOT_FOUND)
+        other_user.refresh_from_db()
+        self.assertEqual(other_user.first_name, "Anton")
 
     def test_user_updating(self) -> None:
         """Тест запроса на изменение данных пользователя"""
