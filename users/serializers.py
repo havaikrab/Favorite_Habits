@@ -1,3 +1,5 @@
+from django.contrib.auth.password_validation import validate_password
+from django.core.exceptions import ValidationError as DjangoValidationError
 from rest_framework import serializers
 
 from .models import CustomUser
@@ -24,10 +26,17 @@ class CustomUserRegisterSerializer(serializers.ModelSerializer):
         )
 
     def validate(self, attrs: dict) -> dict:
-        """Проверка совпадения передаваемых значений password_1 и password_2"""
+        """Проверка совпадения передаваемых значений password и password_confirm
+        и соответствия пароля требованиям, заданным в настройках AUTH_PASSWORD_VALIDATORS"""
 
         if attrs["password"] != attrs["password_confirm"]:
             raise serializers.ValidationError("Пароли не совпадают")
+        # Объект пользователя нужен валидатору, чтобы отклонить пароль, похожий на имя или почту
+        user_data = {key: value for key, value in attrs.items() if key not in ("password", "password_confirm")}
+        try:
+            validate_password(attrs["password"], CustomUser(**user_data))
+        except DjangoValidationError as exc:
+            raise serializers.ValidationError({"password": list(exc.messages)})
         return attrs
 
     def create(self, validated_data: dict) -> CustomUser:

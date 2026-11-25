@@ -3,6 +3,8 @@ from datetime import datetime, timezone
 from unittest import mock
 
 from django.core.cache import cache
+from django.db import IntegrityError, transaction
+from django.db.models import RestrictedError
 from freezegun import freeze_time
 from rest_framework import status
 from rest_framework.test import APITestCase
@@ -136,6 +138,89 @@ class HabitTestCase(APITestCase):
         self.assertEqual(len(Habit.objects.all()), 9)
         self.assertEqual(len(Schedule.objects.all()), 5)
 
+    def post_habit(self, **fields: object) -> dict:
+        """Отправляет запрос на создание привычки пользователем user_5, возвращает код ответа и тело"""
+
+        data = {"place": "place", "action": "action", "time_needed": 10, **fields}
+        response = self.client.post("/habits/", data=data, format="json")
+        return {"status": response.status_code, "body": response.json()}
+
+    def test_related_habit_must_be_pleasant(self) -> None:
+        """Тест запрета указывать в качестве связанной привычку, не являющуюся приятной"""
+
+        useful = Habit.objects.get(pk=7)
+        self.assertFalse(useful.is_pleasant)
+        self.assertEqual(self.post_habit(related_habit=useful.pk)["status"], status.HTTP_400_BAD_REQUEST)
+
+    def test_pleasant_habit_cannot_have_related_habit(self) -> None:
+        """Тест запрета связанной привычки у приятной привычки"""
+
+        pleasant = Habit.objects.get(action="action_8")
+        result = self.post_habit(is_pleasant=True, related_habit=pleasant.pk)
+        self.assertEqual(result["status"], status.HTTP_400_BAD_REQUEST)
+
+    def test_habit_cannot_be_related_to_itself(self) -> None:
+        """Тест запрета связи привычки с самой собой при одновременной смене признака приятной привычки"""
+
+        pleasant = Habit.objects.get(action="action_8")
+        pleasant.required_habits.all().delete()
+        response = self.client.patch(
+            f"/habits/{pleasant.pk}/", data={"is_pleasant": False, "related_habit": pleasant.pk}, format="json"
+        )
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn("сама с собой", str(response.json()))
+        pleasant.refresh_from_db()
+        self.assertTrue(pleasant.is_pleasant)
+
+    def test_pleasant_habit_in_use_cannot_become_useful(self) -> None:
+        """Тест запрета превращения в полезную привычку, на которую ссылаются другие привычки"""
+
+        pleasant = Habit.objects.get(action="action_8")
+        self.assertTrue(pleasant.required_habits.exists())
+        response = self.client.patch(
+            f"/habits/{pleasant.pk}/", data={"is_pleasant": False, "reward": "reward"}, format="json"
+        )
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        pleasant.refresh_from_db()
+        self.assertTrue(pleasant.is_pleasant)
+
+    def test_unused_pleasant_habit_can_become_useful(self) -> None:
+        """Тест возможности превратить приятную привычку, на которую никто не ссылается, в полезную"""
+
+        created = self.post_habit(is_pleasant=True)
+        self.assertEqual(created["status"], status.HTTP_201_CREATED)
+        response = self.client.patch(
+            f"/habits/{created['body']['id']}/", data={"is_pleasant": False, "reward": "reward"}, format="json"
+        )
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+
+    def test_not_own_private_habit_cannot_be_assigned_as_related(self) -> None:
+        """Тест запрета назначения чужой непубличной привычки в качестве связанной"""
+
+        private = Habit.objects.get(action="action_1")
+        self.assertFalse(private.is_public)
+        self.assertEqual(self.post_habit(related_habit=private.pk)["status"], status.HTTP_403_FORBIDDEN)
+
+    def test_unchanged_related_habit_is_not_rechecked(self) -> None:
+        """Тест возможности изменить привычку, если владелец ее связанной привычки сделал ее непубличной"""
+
+        user = CustomUser.objects.get(email="user_4@mail.py")
+        self.client.force_authenticate(user=user)
+        habit = Habit.objects.get(action="action_6")
+        self.assertEqual(habit.related_habit.action, "action_3")
+        Habit.objects.filter(pk=habit.related_habit.pk).update(is_public=False)
+        response = self.client.patch(f"/habits/{habit.pk}/", data={"place": "new_place"}, format="json")
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+
+    def test_habit_with_dependants_cannot_be_deleted(self) -> None:
+        """Тест запрета удаления приятной привычки, на которую ссылаются другие привычки"""
+
+        pleasant = Habit.objects.get(action="action_8")
+        response = self.client.delete(f"/habits/{pleasant.pk}/")
+        self.assertEqual(response.status_code, status.HTTP_409_CONFLICT)
+        self.assertTrue(Habit.objects.filter(pk=pleasant.pk).exists())
+        self.assertEqual(Habit.objects.filter(related_habit=pleasant).count(), 2)
+
 
 class ScheduleTestCase(APITestCase):
     """Группа тестов связанных с обработкой объектов модели Schedule"""
@@ -254,13 +339,90 @@ class ScheduleTestCase(APITestCase):
                 "place": "place_6",
                 "action": "action_6",
                 "is_pleasant": False,
-                "related_habit": 2,
+                "related_habit": 3,
                 "reward": None,
                 "time_needed": 60,
                 "is_public": True,
                 "schedule": "Каждые 2 часа",
             },
         )
+
+    def post_schedule(self, **fields: object) -> int:
+        """Отправляет запрос на создание расписания для привычки 6, возвращает код ответа"""
+
+        data = {"name": "name", "habit": 6, "start_at": "2026-07-19T00:00:00+07:00", **fields}
+        return self.client.post("/schedule/", data=data, format="json").status_code
+
+    def test_schedule_invalid_values_are_rejected(self) -> None:
+        """Тест того, что некорректные значения расписания приводят к ошибке валидации, а не к ошибке сервера"""
+
+        bad_requests = [
+            {"type": "constant_interval", "constant_interval": 60, "start_at": "2026-13-45T25:61:61Z"},
+            {"type": "constant_interval", "constant_interval": 60, "start_at": "2026-02-30T10:00:00Z"},
+            {"type": "constant_interval", "constant_interval": 60, "start_at": "2026-07-19T00:00:00"},
+            {"type": "constant_interval", "constant_interval": 0},
+            {"type": "constant_interval", "constant_interval": True},
+            {"type": "times_in_week", "times_in_week": []},
+            {"type": "times_in_week", "times_in_week": [[1], [2]]},
+            {"type": "times_in_week", "times_in_week": [True, 2]},
+            {"type": "times_in_week", "times_in_week": [5, 5]},
+            {"type": "times_in_month", "times_in_month": [[1]] * 5},
+            {"type": "times_in_month", "times_in_month": [{"a": 1}, 2, 3, 4, 5]},
+        ]
+        for fields in bad_requests:
+            with self.subTest(fields=fields):
+                self.assertEqual(self.post_schedule(**fields), status.HTTP_400_BAD_REQUEST)
+        self.assertFalse(Schedule.objects.filter(habit__pk=6).exists())
+
+    def test_schedule_extreme_dates_do_not_break_server(self) -> None:
+        """Тест того, что предельные даты начала отсчета не приводят к ошибке сервера"""
+
+        types = [
+            {"type": "constant_interval", "constant_interval": 60},
+            {"type": "times_in_week", "times_in_week": [100, 5000]},
+            {"type": "times_in_month", "times_in_month": [1000, 12000, 21000, 30000, 38000, 43600]},
+        ]
+        for start_at in ("0001-01-01T00:00:00Z", "9999-12-31T23:59:59Z", "2026-07-19T00:00:00+23:59"):
+            for fields in types:
+                with self.subTest(start_at=start_at, type=fields["type"]):
+                    Schedule.objects.filter(habit__pk=6).delete()
+                    code = self.post_schedule(start_at=start_at, **fields)
+                    self.assertIn(code, (status.HTTP_201_CREATED, status.HTTP_400_BAD_REQUEST))
+
+    def test_schedule_of_not_own_habit_is_forbidden(self) -> None:
+        """Тест запрета создания расписания для чужой привычки"""
+
+        # Привычка другого пользователя, у которой еще нет расписания
+        other_habit = Habit.objects.get(pk=8)
+        self.assertNotEqual(other_habit.owner, self.user)
+        self.assertFalse(Schedule.objects.filter(habit=other_habit).exists())
+        data = {
+            "name": "name",
+            "habit": other_habit.pk,
+            "type": "constant_interval",
+            "constant_interval": 60,
+            "start_at": "2026-07-19T00:00:00+07:00",
+        }
+        response = self.client.post("/schedule/", data=data, format="json")
+        self.assertEqual(response.status_code, status.HTTP_403_FORBIDDEN)
+
+    def test_next_event_is_recalculated_only_when_time_parameters_change(self) -> None:
+        """Тест пересчета следующего события только при изменении параметров времени расписания"""
+
+        schedule = Schedule.objects.get(name="Каждые 2 часа")
+        Schedule.objects.filter(pk=schedule.pk).update(next_event=12345)
+        url = f"/schedule/{schedule.pk}/"
+        response = self.client.patch(url, data={"name": "Новое название"}, format="json")
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        response = self.client.patch(url, data={"constant_interval": 120}, format="json")
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        schedule.refresh_from_db()
+        self.assertEqual(schedule.name, "Новое название")
+        self.assertEqual(schedule.next_event, 12345)
+        response = self.client.patch(url, data={"constant_interval": 180}, format="json")
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        schedule.refresh_from_db()
+        self.assertNotEqual(schedule.next_event, 12345)
 
 
 class ServiceFuncsTestCase(APITestCase):
@@ -375,15 +537,61 @@ class EventsPipelineTestCase(APITestCase):
         fields.update(kwargs)
         return Habit.objects.create(**fields)
 
-    def test_message_without_related_habit(self) -> None:
-        """Тест формирования сообщения для привычки, у которой удалена связанная привычка"""
+    def test_message_continues_with_reward_or_related_habit(self) -> None:
+        """Тест того, что сообщение о полезной привычке содержит вознаграждение или связанную привычку"""
 
         pleasant = self.make_habit("pleasant", is_pleasant=True, reward=None)
-        habit = self.make_habit("useful", reward=None, related_habit=pleasant)
-        pleasant.delete()
-        habit.refresh_from_db()
-        self.assertIsNone(habit.related_habit)
-        self.assertEqual(create_message(habit), 'Пора отправиться в "place" и сделать "useful"!')
+        with_reward = self.make_habit("useful_1")
+        with_related = self.make_habit("useful_2", reward=None, related_habit=pleasant)
+        self.assertEqual(
+            create_message(with_reward),
+            'Пора отправиться в "place" и сделать "useful_1"! Не забудь про награду "reward"!',
+        )
+        self.assertEqual(
+            create_message(with_related),
+            'Пора отправиться в "place" и сделать "useful_2"! Не забудь порадовать себя, сделав "pleasant".',
+        )
+        self.make_schedule(pleasant)
+        with_related = Habit.objects.get(pk=with_related.pk)
+        self.assertEqual(
+            create_message(with_related),
+            'Пора отправиться в "place" и сделать "useful_2"! Я напомню тебе, когда придет время для "pleasant".',
+        )
+
+    def test_habit_in_use_cannot_be_deleted(self) -> None:
+        """Тест запрета удаления привычки, на которую ссылается другая привычка"""
+
+        pleasant = self.make_habit("pleasant", is_pleasant=True, reward=None)
+        self.make_habit("useful", reward=None, related_habit=pleasant)
+        with self.assertRaises(RestrictedError):
+            pleasant.delete()
+        # Удаление владельца разрешено, так как зависимая привычка принадлежит ему же и удаляется вместе с ним
+        self.user.delete()
+        self.assertFalse(Habit.objects.exists())
+
+    def test_habit_constraint(self) -> None:
+        """Тест ограничения БД: приятная привычка не имеет вознаграждения и связи, у полезной - что-то одно из двух"""
+
+        pleasant = self.make_habit("pleasant", is_pleasant=True, reward=None)
+        valid = [
+            {"is_pleasant": True, "reward": None},
+            {"is_pleasant": False, "reward": "reward"},
+            {"is_pleasant": False, "reward": None, "related_habit": pleasant},
+        ]
+        invalid = [
+            {"is_pleasant": True, "reward": "reward"},
+            {"is_pleasant": True, "reward": None, "related_habit": pleasant},
+            {"is_pleasant": False, "reward": None},
+            {"is_pleasant": False, "reward": ""},
+            {"is_pleasant": False, "reward": "reward", "related_habit": pleasant},
+        ]
+        for i, fields in enumerate(valid):
+            with self.subTest(fields=fields):
+                self.make_habit(f"valid_{i}", **fields)
+        for i, fields in enumerate(invalid):
+            with self.subTest(fields=fields):
+                with self.assertRaises(IntegrityError), transaction.atomic():
+                    self.make_habit(f"invalid_{i}", **fields)
 
     @freeze_time(NOW)
     def test_prepare_events_queues_message_and_moves_next_event(self) -> None:

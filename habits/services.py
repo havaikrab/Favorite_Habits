@@ -100,13 +100,12 @@ def create_message(habit: Habit) -> str:
         if habit.reward:
             message += f' Не забудь про награду "{habit.reward}"!'
         else:
+            # Ограничение в БД гарантирует, что у полезной привычки есть вознаграждение или связанная привычка
             related = habit.related_habit
-            # Связанной привычки может не быть, если она была удалена (on_delete=SET_NULL)
-            if related is not None:
-                if hasattr(related, "schedule"):
-                    message += f' Я напомню тебе, когда придет время для "{related.action}".'
-                else:
-                    message += f' Не забудь порадовать себя, сделав "{related.action}".'
+            if hasattr(related, "schedule"):
+                message += f' Я напомню тебе, когда придет время для "{related.action}".'
+            else:
+                message += f' Не забудь порадовать себя, сделав "{related.action}".'
     return message
 
 

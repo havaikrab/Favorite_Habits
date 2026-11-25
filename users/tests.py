@@ -6,6 +6,8 @@ from django.test import override_settings
 from rest_framework import status
 from rest_framework.test import APITestCase
 
+from habits.models import Habit
+
 from . import services
 from .models import CustomUser
 
@@ -62,6 +64,26 @@ class CustomUserSpecialTestCase(APITestCase):
         self.assertEqual(authorized_user.tg_chat_id, None)
         self.assertEqual(len(authorized_user.tg_secret), 16)
 
+    def test_weak_passwords_are_rejected(self) -> None:
+        """Тест отклонения слишком простых паролей при регистрации"""
+
+        for password in ("12345678", "password", "test_user", "test@user.py"):
+            with self.subTest(password=password):
+                response = self.client.post(
+                    "/users/register/",
+                    data={
+                        "username": "test_user",
+                        "email": "test@user.py",
+                        "first_name": "first_name",
+                        "last_name": "last_name",
+                        "password": password,
+                        "password_confirm": password,
+                    },
+                )
+                self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+                self.assertIn("password", response.json())
+        self.assertFalse(CustomUser.objects.exists())
+
 
 class CustomUserTestCase(APITestCase):
     """Группа тестов связанных с обработкой объектов модели CustomUser"""
@@ -108,6 +130,33 @@ class CustomUserTestCase(APITestCase):
         self.assertEqual(
             data, {"username": "user_5", "email": "user_5@mail.py", "first_name": "Arnold", "last_name": "Petrov"}
         )
+
+
+class CustomUserDeletingTestCase(APITestCase):
+    """Группа тестов удаления аккаунта пользователя, привычки которого связаны с другими привычками"""
+
+    fixtures = ["customuser_fixture.json", "habits_fixture.json", "schedule_fixture.json"]
+
+    def test_user_with_own_linked_habits_can_be_deleted(self) -> None:
+        """Тест удаления аккаунта, если на его приятную привычку ссылаются только его же привычки"""
+
+        user = CustomUser.objects.get(email="user_5@mail.py")
+        self.assertTrue(Habit.objects.filter(owner=user, required_habits__isnull=False).exists())
+        self.client.force_authenticate(user=user)
+        response = self.client.delete(f"/users/{user.pk}/")
+        self.assertEqual(response.status_code, status.HTTP_204_NO_CONTENT)
+        self.assertFalse(Habit.objects.filter(owner=user).exists())
+
+    def test_user_with_habit_used_by_other_user_cannot_be_deleted(self) -> None:
+        """Тест запрета удаления аккаунта, если на его приятную привычку ссылается привычка другого пользователя"""
+
+        user = CustomUser.objects.get(email="user_3@mail.py")
+        self.assertTrue(Habit.objects.filter(related_habit__owner=user).exclude(owner=user).exists())
+        self.client.force_authenticate(user=user)
+        response = self.client.delete(f"/users/{user.pk}/")
+        self.assertEqual(response.status_code, status.HTTP_409_CONFLICT)
+        self.assertTrue(CustomUser.objects.filter(pk=user.pk).exists())
+        self.assertTrue(Habit.objects.filter(owner=user).exists())
 
 
 class TelegramWebhookTestCase(APITestCase):

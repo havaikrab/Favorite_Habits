@@ -15,9 +15,12 @@ class Habit(models.Model):
     is_pleasant: models.BooleanField = models.BooleanField(
         verbose_name="Признак приятной привычки", blank=True, default=False
     )
+    # RESTRICT запрещает удалить приятную привычку, пока на нее ссылаются полезные привычки: иначе у полезной привычки
+    # не осталось бы ни вознаграждения, ни связанной привычки. При этом удаление аккаунта владельца разрешено,
+    # если полезные привычки, ссылающиеся на его привычки, тоже принадлежат ему и удаляются вместе с ними
     related_habit: models.ForeignKey = models.ForeignKey(
         "self",
-        on_delete=models.SET_NULL,
+        on_delete=models.RESTRICT,
         related_name="required_habits",
         verbose_name="Связанная приятная привычка",
         null=True,
@@ -38,6 +41,25 @@ class Habit(models.Model):
         verbose_name = "Привычка"
         verbose_name_plural = "Привычки"
         ordering = ["action", "is_public"]
+        constraints = [
+            models.CheckConstraint(
+                name="habit_reward_or_related_habit",
+                # Приятная привычка не имеет ни вознаграждения, ни связанной привычки,
+                # у полезной привычки должно быть что-то одно из двух
+                condition=(
+                    models.Q(is_pleasant=True, reward__isnull=True, related_habit__isnull=True)
+                    | (
+                        models.Q(is_pleasant=False, reward__isnull=False, related_habit__isnull=True)
+                        & ~models.Q(reward="")
+                    )
+                    | models.Q(is_pleasant=False, reward__isnull=True, related_habit__isnull=False)
+                ),
+                violation_error_message=(
+                    "У приятной привычки не может быть вознаграждения и связанной привычки, "
+                    "у полезной должно быть что-то одно из двух"
+                ),
+            )
+        ]
 
     def __str__(self) -> str:
         """Строковое отображение объекта урока"""
