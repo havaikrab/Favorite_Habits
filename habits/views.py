@@ -76,7 +76,8 @@ class HabitViewSet(ModelViewSet):
         """Разрешение для отображения только собственных привычек пользователя
         и чужих, имеющих положительный признак публикации"""
 
-        queryset = super().get_queryset()
+        # Расписание подгружается тем же запросом: сериализатор обращается к нему для каждой привычки
+        queryset = super().get_queryset().select_related("schedule")
         return queryset.filter(Q(owner=self.request.user) | Q(is_public=True))
 
     def get_permissions(self) -> Sequence:

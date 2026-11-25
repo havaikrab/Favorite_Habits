@@ -1,3 +1,4 @@
+import calendar
 import logging
 from datetime import datetime, timedelta
 
@@ -38,8 +39,10 @@ def get_next_with_times_in_week(start_at: str, times_in_week: list[int], after: 
         seconds_to_add = intervals_count * 604800
         start_stamp += seconds_to_add
     for minute in sorted(times_in_week):
-        if start_stamp + minute * 60 > after_stamp:
-            return int(start_stamp + minute * 60)
+        event_stamp = start_stamp + minute * 60
+        # События не могут наступать раньше начала отсчета (start_at), даже если оно приходится на середину недели
+        if event_stamp > after_stamp and event_stamp >= start_obj.timestamp():
+            return int(event_stamp)
     return int(min(times_in_week) * 60 + start_stamp + 604800)
 
 
@@ -57,15 +60,7 @@ def get_next_with_times_in_month(start_at: str, times_in_month: list[int], after
     else:
         start_month = start_obj.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
     start_month_stamp = start_month.timestamp()
-    if start_month.month == 2:
-        if start_month.year % 4 == 0:
-            days = 29
-        else:
-            days = 28
-    elif start_month.month in [4, 6, 9, 11]:
-        days = 30
-    else:
-        days = 31
+    days = calendar.monthrange(start_month.year, start_month.month)[1]
     end_month_stamp = days * 24 * 60 * 60 + start_month_stamp
     for minute in sorted(times_in_month):
         if max(base_stamp, after_stamp) < start_month_stamp + minute * 60 < end_month_stamp:

@@ -26,13 +26,15 @@ from .services import tg_message_handler
     decorator=extend_schema(
         summary="Регистрация нового пользователя",
         responses={
-            200: OpenApiResponse(description="""
-{"username": "test_user", "email": "test@user.py", "first_name": "Test", "last_name": "User",
+            201: OpenApiResponse(description="""
+{"username": "test_user", "email": "test@user.py", "first_name": "Test", "last_name": "User"}
 """),
             400: OpenApiResponse(description="""
 - Не указано одно или несколько обязательных полей:
   "username", "email", "first_name", "last_name", "password", "password_confirm".
 - Пароли не совпадают.
+- Пароль не соответствует требованиям безопасности: слишком короткий, слишком простой, состоит только из цифр
+  или слишком похож на другие данные пользователя.
 - Пользователь с таким "username" или "email" уже существует.
 """),
         },

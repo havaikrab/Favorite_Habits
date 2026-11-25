@@ -222,6 +222,14 @@ class HabitTestCase(APITestCase):
         self.assertTrue(Habit.objects.filter(pk=pleasant.pk).exists())
         self.assertEqual(Habit.objects.filter(related_habit=pleasant).count(), 2)
 
+    def test_habits_list_does_not_query_schedule_for_each_habit(self) -> None:
+        """Тест того, что число запросов к БД при отображении списка привычек не зависит от их количества"""
+
+        with self.assertNumQueries(2):
+            response = self.client.get("/habits/?page_size=10")
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertGreater(len(response.json()["results"]), 5)
+
 
 class ScheduleTestCase(APITestCase):
     """Группа тестов связанных с обработкой объектов модели Schedule"""
@@ -493,6 +501,33 @@ class NextEventAfterTestCase(APITestCase):
         self.assertEqual(get_next_with_times_in_month(start_at, minutes, after=july + 2000 * 60), july + 12000 * 60)
         self.assertEqual(get_next_with_times_in_month(start_at, minutes, after=july + 43600 * 60), august + 2000 * 60)
 
+    def test_times_in_week_does_not_start_before_start_at(self) -> None:
+        """Тест того, что событие недельного расписания не наступает раньше начала отсчета"""
+
+        start_at = "2026-07-22T12:00:00+00:00"  # среда
+        start = self.stamp(start_at)
+        monday = self.stamp("2026-07-20T00:00:00+00:00")
+        before_start = self.stamp("2026-07-15T00:00:00+00:00")
+        minutes = [100, 3 * 1440]  # понедельник 01:40 и четверг 00:00
+        thursday = monday + 3 * 1440 * 60
+        # Понедельник начала отсчета предшествует start_at, поэтому первым событием будет четверг
+        self.assertEqual(get_next_with_times_in_week(start_at, minutes, after=before_start), thursday)
+        # Событие, совпадающее с началом отсчета, допускается
+        self.assertEqual(get_next_with_times_in_week(start_at, [2 * 1440 + 720], after=before_start), start)
+        # После начала отсчета расписание работает как обычно
+        self.assertEqual(get_next_with_times_in_week(start_at, minutes, after=start + 3600), thursday)
+        self.assertEqual(get_next_with_times_in_week(start_at, minutes, after=thursday), monday + 604800 + 100 * 60)
+
+    def test_times_in_month_february_2100_has_28_days(self) -> None:
+        """Тест длины февраля 2100 года: год делится на 4, но не является високосным"""
+
+        start_at = "2100-02-01T00:00:00+00:00"
+        february = self.stamp(start_at)
+        march = self.stamp("2100-03-01T00:00:00+00:00")
+        # 41000 минут от начала месяца - это уже март: в феврале 2100 года всего 40320 минут
+        after = february + 100 * 60
+        self.assertEqual(get_next_with_times_in_month(start_at, [100, 41000], after=after), march + 100 * 60)
+
 
 class EventsPipelineTestCase(APITestCase):
     """Группа тестов подготовки и отправки сообщений о наступлении событий"""
@@ -674,3 +709,36 @@ class EventsPipelineTestCase(APITestCase):
         ):
             scheduled_prepare_events()
         self.assertEqual([c[0] for c in calls.mock_calls], ["prepare_events", "set_tg_webhook"])
+
+
+class HabitsAdminTestCase(APITestCase):
+    """Группа тестов страниц объектов приложения habits в админ-панели"""
+
+    fixtures = ["customuser_fixture.json", "habits_fixture.json", "schedule_fixture.json"]
+
+    def setUp(self) -> None:
+        """Создание и авторизация суперпользователя"""
+
+        admin = CustomUser.objects.create_superuser(username="admin", email="admin@mail.py", password="AdminPass-123")
+        self.client.force_login(admin)
+
+    def found(self, url: str) -> int:
+        """Возвращает число объектов, найденных на странице списка админ-панели"""
+
+        response = self.client.get(url)
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        return int(response.context["cl"].result_count)
+
+    def test_habit_search(self) -> None:
+        """Тест поиска привычек по электронной почте владельца и названию действия"""
+
+        self.assertEqual(self.found("/admin/habits/habit/"), 10)
+        self.assertEqual(self.found("/admin/habits/habit/?q=user_5"), 4)
+        self.assertEqual(self.found("/admin/habits/habit/?q=action_1"), 2)
+
+    def test_schedule_search(self) -> None:
+        """Тест поиска расписаний по названию и действию связанной привычки"""
+
+        self.assertEqual(self.found("/admin/habits/schedule/"), 6)
+        self.assertEqual(self.found("/admin/habits/schedule/?q=action_4"), 1)
+        self.assertEqual(self.found("/admin/habits/schedule/?q=вечером"), 1)

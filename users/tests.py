@@ -3,6 +3,7 @@ from unittest import mock
 
 from django.core.cache import cache
 from django.test import override_settings
+from django.utils import timezone
 from rest_framework import status
 from rest_framework.test import APITestCase
 
@@ -130,6 +131,84 @@ class CustomUserTestCase(APITestCase):
         self.assertEqual(
             data, {"username": "user_5", "email": "user_5@mail.py", "first_name": "Arnold", "last_name": "Petrov"}
         )
+
+
+class CustomUserAdminTestCase(APITestCase):
+    """Группа тестов страниц пользователей в админ-панели"""
+
+    fixtures = ["customuser_fixture.json"]
+
+    def setUp(self) -> None:
+        """Создание и авторизация суперпользователя"""
+
+        self.admin = CustomUser.objects.create_superuser(
+            username="admin", email="admin@mail.py", password="AdminPass-123"
+        )
+        self.client.force_login(self.admin)
+
+    def test_user_created_in_admin_has_hashed_password(self) -> None:
+        """Тест того, что пароль пользователя, созданного в админ-панели, хранится в виде хеша
+        и позволяет авторизоваться"""
+
+        password = "Str0ng-Passw0rd"
+        response = self.client.post(
+            "/admin/users/customuser/add/",
+            data={
+                "username": "newbie",
+                "email": "newbie@mail.py",
+                "first_name": "New",
+                "last_name": "Bie",
+                "usable_password": "true",
+                "password1": password,
+                "password2": password,
+            },
+        )
+        self.assertEqual(response.status_code, status.HTTP_302_FOUND)
+        user = CustomUser.objects.get(email="newbie@mail.py")
+        self.assertNotEqual(user.password, password)
+        self.assertTrue(user.password.startswith("pbkdf2_sha256$"))
+        self.assertTrue(user.check_password(password))
+        self.client.logout()
+        login_response = self.client.post("/users/login/", data={"email": "newbie@mail.py", "password": password})
+        self.assertEqual(login_response.status_code, status.HTTP_200_OK)
+
+    def test_admin_user_pages(self) -> None:
+        """Тест страниц списка, поиска и изменения пользователей, включая суперпользователя без ключа телеграма"""
+
+        user = CustomUser.objects.get(email="user_1@mail.py")
+        self.assertEqual(self.admin.tg_secret, "")
+        urls = [
+            "/admin/users/customuser/",
+            "/admin/users/customuser/?q=user_1",
+            f"/admin/users/customuser/{user.pk}/change/",
+            f"/admin/users/customuser/{self.admin.pk}/change/",
+            "/admin/users/customuser/add/",
+        ]
+        for url in urls:
+            with self.subTest(url=url):
+                self.assertEqual(self.client.get(url).status_code, status.HTTP_200_OK)
+
+    def test_superuser_can_be_saved_without_telegram_secret(self) -> None:
+        """Тест того, что сохранение пользователя в админ-панели не требует заполнения служебных полей телеграма"""
+
+        url = f"/admin/users/customuser/{self.admin.pk}/change/"
+        joined = timezone.localtime(self.admin.date_joined)
+        data = {
+            "username": self.admin.username,
+            "email": self.admin.email,
+            "first_name": "Changed",
+            "last_name": "Admin",
+            "is_active": "on",
+            "is_staff": "on",
+            "is_superuser": "on",
+            "date_joined_0": joined.strftime("%Y-%m-%d"),
+            "date_joined_1": joined.strftime("%H:%M:%S"),
+        }
+        response = self.client.post(url, data=data)
+        self.assertEqual(response.status_code, status.HTTP_302_FOUND)
+        self.admin.refresh_from_db()
+        self.assertEqual(self.admin.first_name, "Changed")
+        self.assertEqual(self.admin.tg_secret, "")
 
 
 class CustomUserDeletingTestCase(APITestCase):
