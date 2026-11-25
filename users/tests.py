@@ -234,21 +234,20 @@ class TelegramWebhookTestCase(APITestCase):
         self.assertEqual(self.user.tg_chat_id, 777)
 
 
+TEST_TOKEN = "123456:SECRET_BOT_TOKEN"
+
+
+@override_settings(TG_BOT_ACCESS=TEST_TOKEN, TG_WEBHOOK_SECRET="hook_secret", WEBHOOK_PATH="https://site/hook/")
 class TelegramServicesTestCase(APITestCase):
     """Группа тестов для функций обращения к API телеграма"""
 
-    TOKEN = "123456:SECRET_BOT_TOKEN"
+    TOKEN = TEST_TOKEN
 
     def setUp(self) -> None:
-        """Очистка признака установки вебхука и подмена ключа доступа бота"""
+        """Очистка признака установки вебхука"""
 
         cache.delete(services.WEBHOOK_FLAG_KEY)
         self.addCleanup(cache.delete, services.WEBHOOK_FLAG_KEY)
-        patcher = mock.patch.multiple(
-            services, TG_BOT_ACCESS=self.TOKEN, TG_WEBHOOK_SECRET="hook_secret", WEBHOOK_PATH="https://site/hook/"
-        )
-        patcher.start()
-        self.addCleanup(patcher.stop)
 
     def test_set_webhook_sends_secret_with_timeout_and_runs_once(self) -> None:
         """Тест передачи адреса и секрета вебхука с таймаутом и отсутствия повторных запросов"""
@@ -267,7 +266,7 @@ class TelegramServicesTestCase(APITestCase):
 
         with mock.patch("users.services.requests.post", return_value=mock.Mock(ok=True)) as post:
             services.set_tg_webhook()
-            with mock.patch.object(services, "WEBHOOK_PATH", "https://other-site/hook/"):
+            with override_settings(WEBHOOK_PATH="https://other-site/hook/"):
                 services.set_tg_webhook()
         self.assertEqual(post.call_count, 2)
 
@@ -300,5 +299,5 @@ class TelegramServicesTestCase(APITestCase):
     def test_hide_token_with_empty_token(self) -> None:
         """Тест того, что при пустом ключе бота текст ошибки не искажается"""
 
-        with mock.patch.object(services, "TG_BOT_ACCESS", ""):
+        with override_settings(TG_BOT_ACCESS=""):
             self.assertEqual(services.hide_tg_token("some error"), "some error")

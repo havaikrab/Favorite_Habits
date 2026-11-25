@@ -5,6 +5,7 @@ from unittest import mock
 from django.core.cache import cache
 from django.db import IntegrityError, transaction
 from django.db.models import RestrictedError
+from django.test import override_settings
 from freezegun import freeze_time
 from rest_framework import status
 from rest_framework.test import APITestCase
@@ -645,6 +646,7 @@ class EventsPipelineTestCase(APITestCase):
         self.assertEqual(broken.next_event, self.event_stamp)
         self.assertEqual(valid.next_event, self.event_stamp + 3600)
 
+    @override_settings(USE_TELEGRAM_INTEGRATION=True)
     def test_sending_late_messages_once(self) -> None:
         """Тест отправки сообщений при опоздании задачи в пределах допуска и отсутствия повторной отправки"""
 
@@ -655,19 +657,18 @@ class EventsPipelineTestCase(APITestCase):
         cache.set(too_late_key, {self.chat_id: ["expired"]}, 60)
         with (
             mock.patch("habits.tasks.time", return_value=self.now_stamp),
-            mock.patch("habits.tasks.USE_TELEGRAM_INTEGRATION", True),
             mock.patch("habits.tasks.send_telegram_message") as send,
         ):
             execute_tg_messages_sending()
             execute_tg_messages_sending()
         self.assertEqual(send.call_args_list, [mock.call(self.chat_id, "first"), mock.call(self.chat_id, "second")])
 
+    @override_settings(USE_TELEGRAM_INTEGRATION=True)
     def test_webhook_is_set_after_events_preparation(self) -> None:
         """Тест того, что передача адреса вебхука выполняется после подготовки событий"""
 
         calls = mock.Mock()
         with (
-            mock.patch("habits.tasks.USE_TELEGRAM_INTEGRATION", True),
             mock.patch("habits.tasks.prepare_events", calls.prepare_events),
             mock.patch("habits.tasks.set_tg_webhook", calls.set_tg_webhook),
         ):

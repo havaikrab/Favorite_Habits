@@ -8,6 +8,15 @@ load_dotenv(override=True)
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 
+
+def env_list(name: str, default: str = "") -> list[str]:
+    """Возвращает список значений переменной окружения, перечисленных через запятую.
+    Пробелы вокруг значений и пустые элементы отбрасываются: незаданная переменная дает пустой список,
+    а не список из одной пустой строки, который Django и django-cors-headers считают ошибкой."""
+
+    return [item.strip() for item in os.getenv(name, default).split(",") if item.strip()]
+
+
 TEST_MODE = os.getenv("TEST_MODE", "False").lower() == "true"
 
 SECRET_KEY = os.getenv("SECRET_KEY")
@@ -20,7 +29,8 @@ USE_TEST_WEBHOOK = os.getenv("USE_TEST_WEBHOOK", "False").lower() == "true"
 
 CURRENT_SITE = os.getenv("CURRENT_SITE", "http://localhost:8000")
 
-ALLOWED_HOSTS: list = ["*"]
+# По умолчанию допускаются любые адреса. Для продакшена рекомендуется перечислить допустимые адреса через запятую
+ALLOWED_HOSTS: list = env_list("ALLOWED_HOSTS", "*")
 
 WEBHOOK_PATH = CURRENT_SITE + "/users/webhook/"
 
@@ -77,11 +87,11 @@ WSGI_APPLICATION = "config.wsgi.application"
 
 DATABASES = {
     "default": {
-        "ENGINE": "django.db.backends.postgresql_psycopg2",
+        "ENGINE": "django.db.backends.postgresql",
         "NAME": os.getenv("DB_NAME"),
         "USER": os.getenv("DB_USER"),
         "PASSWORD": os.getenv("DB_PASSWORD"),
-        "HOST": "db",
+        "HOST": os.getenv("DB_HOST", "db"),
         "PORT": "5432",
     }
 }
@@ -110,7 +120,6 @@ USE_I18N = True
 USE_TZ = True
 
 STATIC_URL = "static/"
-STATICFILES_DIRS = (BASE_DIR / "static",)
 STATIC_ROOT = BASE_DIR / "staticfiles"
 
 REST_FRAMEWORK = {
@@ -157,9 +166,9 @@ CACHE_DB = os.getenv("CACHE_DB", "1")
 CACHES = {"default": {"BACKEND": "django.core.cache.backends.redis.RedisCache", "LOCATION": f"{REDIS_URL}{CACHE_DB}"}}
 
 CELERY_BROKER_DB = os.getenv("CELERY_BROKER_DB", "2")
-CELERY_BROKER_URL = f"redis://redis/{CELERY_BROKER_DB}"
+CELERY_BROKER_URL = f"{REDIS_URL}{CELERY_BROKER_DB}"
 CELERY_RESULT_DB = os.getenv("CELERY_RESULT_DB", "3")
-CELERY_RESULT_BACKEND = f"redis://redis/{CELERY_RESULT_DB}"
+CELERY_RESULT_BACKEND = f"{REDIS_URL}{CELERY_RESULT_DB}"
 CELERY_TIMEZONE = TIME_ZONE
 CELERY_TASK_TRACK_STARTED = os.getenv("CELERY_TASK_TRACK_STARTED", "true").lower() == "true"
 CELERY_TASK_TIME_LIMIT = int(os.getenv("CELERY_TASK_TIME_LIMIT", 63))
@@ -178,8 +187,8 @@ CELERY_BEAT_SCHEDULE = {
 if DEBUG:
     CORS_ALLOW_ALL_ORIGINS = True
 else:
-    CORS_ALLOWED_ORIGINS = os.getenv("CORS_ALLOWED_ORIGINS", "").split(",")
-    CSRF_TRUSTED_ORIGINS = os.getenv("CSRF_TRUSTED_ORIGINS", "").split(",")
+    CORS_ALLOWED_ORIGINS = env_list("CORS_ALLOWED_ORIGINS")
+    CSRF_TRUSTED_ORIGINS = env_list("CSRF_TRUSTED_ORIGINS")
 
 SPECTACULAR_SETTINGS = {
     "TITLE": "Favorite Habits API",
@@ -189,11 +198,11 @@ SPECTACULAR_SETTINGS = {
 }
 
 if TEST_MODE:
-    SECRET_KEY = "django-secret_test_key"
-    DEBUG = True
+    # Известный ключ используется, только если настоящий не задан. Режим отладки в тестовом режиме не включается
+    SECRET_KEY = SECRET_KEY or "django-secret_test_key_used_only_in_test_mode"
     DATABASES = {
         "default": {
-            "ENGINE": "django.db.backends.postgresql_psycopg2",
+            "ENGINE": "django.db.backends.postgresql",
             "NAME": "test_db",
             "USER": "test_user",
             "PASSWORD": "test_password",

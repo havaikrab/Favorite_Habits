@@ -4,17 +4,11 @@ import secrets
 from typing import Any
 
 import requests
+from django.conf import settings
 from django.core.cache import cache
 from django.core.exceptions import ObjectDoesNotExist
 from django.core.mail import send_mail
 
-from config.settings import (
-    EMAIL_HOST_USER,
-    TG_BOT_ACCESS,
-    TG_BOT_LINK_HEAD,
-    TG_WEBHOOK_SECRET,
-    WEBHOOK_PATH,
-)
 from users.models import CustomUser
 
 logger = logging.getLogger(__name__)
@@ -31,8 +25,8 @@ TG_API_TIMEOUT = 10
 def hide_tg_token(text: str) -> str:
     """Скрывает ключ доступа бота в тексте, например, в сообщении об ошибке, содержащем url запроса"""
 
-    if TG_BOT_ACCESS:
-        return text.replace(TG_BOT_ACCESS, "_key_was_hidden_see_env_file")
+    if settings.TG_BOT_ACCESS:
+        return text.replace(settings.TG_BOT_ACCESS, "_key_was_hidden_see_env_file")
     return text
 
 
@@ -41,13 +35,13 @@ def set_tg_webhook() -> None:
     После успешной передачи факт запоминается в кеше, и пока не истек срок хранения или не изменились
     параметры вебхука, повторные запросы к API телеграма не выполняются."""
 
-    signature = hashlib.sha256(f"{WEBHOOK_PATH}\n{TG_WEBHOOK_SECRET}".encode()).hexdigest()
+    signature = hashlib.sha256(f"{settings.WEBHOOK_PATH}\n{settings.TG_WEBHOOK_SECRET}".encode()).hexdigest()
     if cache.get(WEBHOOK_FLAG_KEY) == signature:
         return
-    url = f"https://api.telegram.org/bot{TG_BOT_ACCESS}/setWebhook"
-    payload = {"url": WEBHOOK_PATH}
-    if TG_WEBHOOK_SECRET:
-        payload["secret_token"] = TG_WEBHOOK_SECRET
+    url = f"https://api.telegram.org/bot{settings.TG_BOT_ACCESS}/setWebhook"
+    payload = {"url": settings.WEBHOOK_PATH}
+    if settings.TG_WEBHOOK_SECRET:
+        payload["secret_token"] = settings.TG_WEBHOOK_SECRET
     try:
         response = requests.post(url, json=payload, timeout=TG_API_TIMEOUT)
     except Exception as exc:
@@ -64,7 +58,7 @@ def set_tg_webhook() -> None:
 def send_tg_bot_link(user: CustomUser, secret: str) -> None:
     """Отправляет зарегистрировавшемуся пользователю ссылку на телеграм-бота приложения"""
 
-    user_link = TG_BOT_LINK_HEAD + f"?start={secret}"
+    user_link = settings.TG_BOT_LINK_HEAD + f"?start={secret}"
     try:
         send_mail(
             subject="Регистрация в Favorite Habits.",
@@ -74,7 +68,7 @@ def send_tg_bot_link(user: CustomUser, secret: str) -> None:
 перейди по ссылке ниже и отправь "/start"
 {user_link}
 """,
-            from_email=EMAIL_HOST_USER,
+            from_email=settings.EMAIL_HOST_USER,
             recipient_list=[user.email],
             fail_silently=False,
         )
@@ -85,7 +79,7 @@ def send_tg_bot_link(user: CustomUser, secret: str) -> None:
 def send_telegram_message(chat_id: int, message: str) -> None:
     """Отправляет сообщение пользователю в Telegram"""
 
-    url = f"https://api.telegram.org/bot{TG_BOT_ACCESS}/sendMessage"
+    url = f"https://api.telegram.org/bot{settings.TG_BOT_ACCESS}/sendMessage"
     payload = {"chat_id": chat_id, "text": message}
     try:
         requests.post(url, json=payload, timeout=TG_API_TIMEOUT)  # type: ignore

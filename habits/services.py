@@ -1,9 +1,9 @@
 import logging
 from datetime import datetime, timedelta
 
+from django.conf import settings
 from django.core.cache import cache
 
-from config.settings import CELERY_TASK_TIME_LIMIT
 from habits.models import Habit, Schedule
 
 logger = logging.getLogger(__name__)
@@ -143,7 +143,7 @@ def prepare_events() -> None:
     Ошибка при обработке одного расписания не влияет на обработку остальных."""
 
     now_stamp = datetime.now().timestamp()
-    upper_stamp = now_stamp + CELERY_TASK_TIME_LIMIT
+    upper_stamp = now_stamp + settings.CELERY_TASK_TIME_LIMIT
     queryset = Schedule.objects.filter(next_event__lt=upper_stamp).select_related(
         "habit__owner", "habit__related_habit__schedule"
     )
@@ -170,6 +170,6 @@ def prepare_events() -> None:
                 # вознаграждение), запланированные на одну секунду, дают пользователю одно сообщение
                 if text not in chat_messages:
                     chat_messages.append(text)
-        cache.set(key, messages, CELERY_TASK_TIME_LIMIT + 10)
+        cache.set(key, messages, settings.CELERY_TASK_TIME_LIMIT + 10)
     if processed:
         Schedule.objects.bulk_update(processed, ["next_event"])
