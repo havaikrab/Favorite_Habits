@@ -1,3 +1,22 @@
+# Общие настройки сервисов, использующих образ приложения.
+# Переменная IMAGE_NAME (имя образа в Docker Hub) записывается в .env при каждом деплое
+x-app: &app
+    image: ${IMAGE_NAME:?Переменная IMAGE_NAME не задана в .env}
+    env_file:
+        - .env
+    environment:
+        # Адреса сервисов внутри сети Docker. Внутри контейнеров эти значения принудительно заменяются,
+        # чтобы значения DB_HOST, REDIS_HOST, REDIS_PORT из .env на них не влияли
+        DB_HOST: db
+        REDIS_HOST: redis
+        REDIS_PORT: "6379"
+    depends_on:
+        db:
+            condition: service_healthy
+        redis:
+            condition: service_healthy
+    restart: unless-stopped
+
 services:
     db:
         image: postgres:16
@@ -12,8 +31,9 @@ services:
             interval: 30s
             timeout: 10s
             retries: 5
+        restart: unless-stopped
     redis:
-        image: redis:latest
+        image: redis:7
         healthcheck:
             test: ["CMD", "redis-cli", "ping"]
             interval: 10s
@@ -21,67 +41,33 @@ services:
             retries: 5
         restart: unless-stopped
     celery_worker:
-        image: ${IMAGE_NAME}
+        <<: *app
         command: celery -A config worker --loglevel=${CELERY_LOG_LEVEL:-INFO}
-        environment:
-            - SECRET_KEY=${SECRET_KEY}
-            - DB_NAME=${DB_NAME}
-            - DB_USER=${DB_USER}
-            - DB_PASSWORD=${DB_PASSWORD}
-            - DJANGO_SETTINGS_MODULE=config.settings
-            - CELERY_BROKER_URL=redis://redis/${CELERY_BROKER_DB}
-            - CELERY_RESULT_BACKEND=redis://redis/${CELERY_RESULT_DB}
-            - TG_BOT_ACCESS=${TG_BOT_ACCESS}
-        depends_on:
-            db:
-                condition: service_healthy
-            redis:
-                condition: service_healthy
-        restart: unless-stopped
     celery_beat:
-        image: ${IMAGE_NAME}
+        <<: *app
         command: celery -A config beat --loglevel=${CELERY_LOG_LEVEL:-INFO}
-        environment:
-            - SECRET_KEY=${SECRET_KEY}
-            - DJANGO_SETTINGS_MODULE=config.settings
-            - CELERY_BROKER_URL=redis://redis:6379/2
-            - CELERY_RESULT_BACKEND=redis://redis:6379/3
-        depends_on:
-            db:
-                condition: service_healthy
-            redis:
-                condition: service_healthy
-        restart: unless-stopped
     web:
-        image: ${IMAGE_NAME}
-        env_file:
-            - .env
+        <<: *app
         volumes:
             - static_volume:/app/staticfiles
-            - media_volume:/app/media
-        ports:
-            - "8000:8000"
-        depends_on:
-            db:
-                condition: service_healthy
-            redis:
-                condition: service_healthy
+        # Порт доступен только другим контейнерам (nginx), снаружи приложение доступно через nginx
+        expose:
+            - "8000"
         command: >
             bash -c "
                 python manage.py collectstatic --noinput &&
                 python manage.py migrate &&
-                gunicorn config.wsgi:application --bind 0.0.0.0:8000"
+                gunicorn config.wsgi:application --bind 0.0.0.0:8000 --workers 3 --access-logfile -"
     nginx:
-        build:
-            context: ./nginx
+        image: nginx:1.27
         ports:
             - "80:80"
         volumes:
-            - ./nginx/nginx.conf:/etc/nginx/nginx.conf
-            - static_volume:/app/staticfiles
+            - ./nginx/nginx.conf:/etc/nginx/nginx.conf:ro
+            - static_volume:/app/staticfiles:ro
         depends_on:
             - web
+        restart: unless-stopped
 volumes:
     postgres_data:
     static_volume:
-    media_volume:
