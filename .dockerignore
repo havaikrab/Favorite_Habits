@@ -6,3 +6,5 @@
 !manage.py
 !poetry.lock
 !pyproject.toml
+**/__pycache__
+**/*.pyc

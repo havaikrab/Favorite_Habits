@@ -4,28 +4,48 @@ from pathlib import Path
 
 from dotenv import load_dotenv
 
-load_dotenv(override=True)
+# Значения из файла .env не заменяют переменные окружения, заданные снаружи (например, в docker-compose):
+# иначе смонтированный в контейнер файл .env отменял бы настройки, которые compose задает контейнеру принудительно
+load_dotenv()
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 
-TEST_MODE = os.getenv("TEST_MODE", "False").lower() == "true"
+
+def env(name: str, default: str | int = "") -> str:
+    """Возвращает значение переменной окружения. Пустое значение (например, строка NAME= в файле .env,
+    скопированном из шаблона) приравнивается к незаданному, и возвращается значение по умолчанию."""
+
+    value = os.getenv(name, "").strip()
+    return value if value else str(default)
+
+
+def env_list(name: str, default: str = "") -> list[str]:
+    """Возвращает список значений переменной окружения, перечисленных через запятую.
+    Пробелы вокруг значений и пустые элементы отбрасываются: незаданная переменная дает пустой список,
+    а не список из одной пустой строки, который Django и django-cors-headers считают ошибкой."""
+
+    return [item.strip() for item in env(name, default).split(",") if item.strip()]
+
+
+TEST_MODE = env("TEST_MODE", "False").lower() == "true"
 
 SECRET_KEY = os.getenv("SECRET_KEY")
 
-DEBUG = os.getenv("DEBUG", "").lower() == "true"
+DEBUG = env("DEBUG", "").lower() == "true"
 
-USE_TELEGRAM_INTEGRATION = os.getenv("USE_TELEGRAM_INTEGRATION", "True").lower() == "true"
+USE_TELEGRAM_INTEGRATION = env("USE_TELEGRAM_INTEGRATION", "True").lower() == "true"
 
-USE_TEST_WEBHOOK = os.getenv("USE_TEST_WEBHOOK", "False").lower() == "true"
+USE_TEST_WEBHOOK = env("USE_TEST_WEBHOOK", "False").lower() == "true"
 
-CURRENT_SITE = os.getenv("CURRENT_SITE", "http://localhost:8000")
+CURRENT_SITE = env("CURRENT_SITE", "http://localhost:8000")
 
-ALLOWED_HOSTS: list = ["*"]
+# По умолчанию допускаются любые адреса. Для продакшена рекомендуется перечислить допустимые адреса через запятую
+ALLOWED_HOSTS: list = env_list("ALLOWED_HOSTS", "*")
 
 WEBHOOK_PATH = CURRENT_SITE + "/users/webhook/"
 
 if DEBUG and USE_TELEGRAM_INTEGRATION and USE_TEST_WEBHOOK:
-    WEBHOOK_PATH = os.getenv("TEST_WEBHOOK_PATH", "http://localhost:8000")
+    WEBHOOK_PATH = env("TEST_WEBHOOK_PATH", "http://localhost:8000")
     WEBHOOK_PATH += "/users/webhook/"
 
 INSTALLED_APPS = [
@@ -77,11 +97,11 @@ WSGI_APPLICATION = "config.wsgi.application"
 
 DATABASES = {
     "default": {
-        "ENGINE": "django.db.backends.postgresql_psycopg2",
+        "ENGINE": "django.db.backends.postgresql",
         "NAME": os.getenv("DB_NAME"),
         "USER": os.getenv("DB_USER"),
         "PASSWORD": os.getenv("DB_PASSWORD"),
-        "HOST": "db",
+        "HOST": env("DB_HOST", "db"),
         "PORT": "5432",
     }
 }
@@ -103,15 +123,17 @@ AUTH_PASSWORD_VALIDATORS = [
 
 AUTH_USER_MODEL = "users.CustomUser"
 
-TIME_ZONE = os.getenv("LOCAL_TIME_ZONE", "UTC")
+TIME_ZONE = env("LOCAL_TIME_ZONE", "UTC")
 
 USE_I18N = True
 
 USE_TZ = True
 
 STATIC_URL = "static/"
-STATICFILES_DIRS = (BASE_DIR / "static",)
 STATIC_ROOT = BASE_DIR / "staticfiles"
+
+# Тестовые данные, общие для всех приложений
+FIXTURE_DIRS = [BASE_DIR / "fixtures"]
 
 REST_FRAMEWORK = {
     "DEFAULT_AUTHENTICATION_CLASSES": ["rest_framework_simplejwt.authentication.JWTAuthentication"],
@@ -127,40 +149,44 @@ REST_FRAMEWORK = {
         "rest_framework.filters.OrderingFilter",
     ],
     "DEFAULT_SCHEMA_CLASS": "drf_spectacular.openapi.AutoSchema",
+    "EXCEPTION_HANDLER": "config.exceptions.custom_exception_handler",
 }
 
 SIMPLE_JWT = {
-    "ACCESS_TOKEN_LIFETIME": timedelta(minutes=int(os.getenv("ACCESS_TOKEN_LIFETIME", 5))),
-    "REFRESH_TOKEN_LIFETIME": timedelta(days=int(os.getenv("REFRESH_TOKEN_LIFETIME", 1))),
+    "ACCESS_TOKEN_LIFETIME": timedelta(minutes=int(env("ACCESS_TOKEN_LIFETIME", 5))),
+    "REFRESH_TOKEN_LIFETIME": timedelta(days=int(env("REFRESH_TOKEN_LIFETIME", 1))),
 }
 
 EMAIL_BACKEND = "django.core.mail.backends.smtp.EmailBackend"
-EMAIL_HOST = os.getenv("EMAIL_HOST", "smtp.gmail.com")
-EMAIL_PORT = int(os.getenv("EMAIL_PORT", 587))
-EMAIL_USE_TLS = os.getenv("EMAIL_USE_TLS", "True").lower() == "true"
-EMAIL_USE_SSL = os.getenv("EMAIL_USE_SSL", "False").lower() == "true"
+EMAIL_HOST = env("EMAIL_HOST", "smtp.gmail.com")
+EMAIL_PORT = int(env("EMAIL_PORT", 587))
+EMAIL_USE_TLS = env("EMAIL_USE_TLS", "True").lower() == "true"
+EMAIL_USE_SSL = env("EMAIL_USE_SSL", "False").lower() == "true"
+# Без ограничения запрос регистрации при недоступном SMTP-сервере ждал бы ответа до системного таймаута сети
+EMAIL_TIMEOUT = int(env("EMAIL_TIMEOUT", 10))
 EMAIL_HOST_USER = os.getenv("EMAIL_HOST_USER")
 EMAIL_HOST_PASSWORD = os.getenv("EMAIL_HOST_PASSWORD")
 
-TG_BOT_LINK_HEAD = os.getenv("TG_BOT_LINK", "")
-TG_BOT_ACCESS = os.getenv("TG_BOT_ACCESS", "")
+TG_BOT_LINK_HEAD = env("TG_BOT_LINK", "")
+TG_BOT_ACCESS = env("TG_BOT_ACCESS", "")
+TG_WEBHOOK_SECRET = env("TG_WEBHOOK_SECRET", "")
 
 if TEST_MODE:
     REDIS_HOST = "localhost"
 else:
-    REDIS_HOST = os.getenv("REDIS_HOST", "redis")
-REDIS_URL = "redis://" + REDIS_HOST + ":" + os.getenv("REDIS_PORT", "6379") + "/"
+    REDIS_HOST = env("REDIS_HOST", "redis")
+REDIS_URL = "redis://" + REDIS_HOST + ":" + env("REDIS_PORT", "6379") + "/"
 
-CACHE_DB = os.getenv("CACHE_DB", "1")
+CACHE_DB = env("CACHE_DB", "1")
 CACHES = {"default": {"BACKEND": "django.core.cache.backends.redis.RedisCache", "LOCATION": f"{REDIS_URL}{CACHE_DB}"}}
 
-CELERY_BROKER_DB = os.getenv("CELERY_BROKER_DB", "2")
-CELERY_BROKER_URL = f"redis://redis/{CELERY_BROKER_DB}"
-CELERY_RESULT_DB = os.getenv("CELERY_RESULT_DB", "3")
-CELERY_RESULT_BACKEND = f"redis://redis/{CELERY_RESULT_DB}"
+CELERY_BROKER_DB = env("CELERY_BROKER_DB", "2")
+CELERY_BROKER_URL = f"{REDIS_URL}{CELERY_BROKER_DB}"
+CELERY_RESULT_DB = env("CELERY_RESULT_DB", "3")
+CELERY_RESULT_BACKEND = f"{REDIS_URL}{CELERY_RESULT_DB}"
 CELERY_TIMEZONE = TIME_ZONE
-CELERY_TASK_TRACK_STARTED = os.getenv("CELERY_TASK_TRACK_STARTED", "true").lower() == "true"
-CELERY_TASK_TIME_LIMIT = int(os.getenv("CELERY_TASK_TIME_LIMIT", 63))
+CELERY_TASK_TRACK_STARTED = env("CELERY_TASK_TRACK_STARTED", "true").lower() == "true"
+CELERY_TASK_TIME_LIMIT = int(env("CELERY_TASK_TIME_LIMIT", 63))
 
 CELERY_BEAT_SCHEDULE = {
     "scheduled_prepare_events": {
@@ -176,8 +202,8 @@ CELERY_BEAT_SCHEDULE = {
 if DEBUG:
     CORS_ALLOW_ALL_ORIGINS = True
 else:
-    CORS_ALLOWED_ORIGINS = os.getenv("CORS_ALLOWED_ORIGINS", "").split(",")
-    CSRF_TRUSTED_ORIGINS = os.getenv("CSRF_TRUSTED_ORIGINS", "").split(",")
+    CORS_ALLOWED_ORIGINS = env_list("CORS_ALLOWED_ORIGINS")
+    CSRF_TRUSTED_ORIGINS = env_list("CSRF_TRUSTED_ORIGINS")
 
 SPECTACULAR_SETTINGS = {
     "TITLE": "Favorite Habits API",
@@ -187,11 +213,11 @@ SPECTACULAR_SETTINGS = {
 }
 
 if TEST_MODE:
-    SECRET_KEY = "django-secret_test_key"
-    DEBUG = True
+    # Известный ключ используется, только если настоящий не задан. Режим отладки в тестовом режиме не включается
+    SECRET_KEY = SECRET_KEY or "django-secret_test_key_used_only_in_test_mode"
     DATABASES = {
         "default": {
-            "ENGINE": "django.db.backends.postgresql_psycopg2",
+            "ENGINE": "django.db.backends.postgresql",
             "NAME": "test_db",
             "USER": "test_user",
             "PASSWORD": "test_password",

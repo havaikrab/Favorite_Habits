@@ -1,3 +1,22 @@
+# Общие настройки сервисов, использующих образ приложения
+x-app: &app
+    build: .
+    image: favorite-habits:dev
+    env_file:
+        - .env
+    environment:
+        # Адреса сервисов внутри сети Docker. Значения DB_HOST, REDIS_HOST и REDIS_PORT из .env предназначены
+        # для запуска приложения вне контейнеров, а DB_PORT и REDIS_PORT - еще и для доступа к контейнерам снаружи.
+        # Внутри контейнеров эти значения принудительно заменяются, чтобы .env на них не влиял
+        DB_HOST: db
+        REDIS_HOST: redis
+        REDIS_PORT: "6379"
+    depends_on:
+        db:
+            condition: service_healthy
+        redis:
+            condition: service_healthy
+
 services:
     db:
         image: postgres:16
@@ -5,8 +24,9 @@ services:
             POSTGRES_DB: ${DB_NAME}
             POSTGRES_USER: ${DB_USER}
             POSTGRES_PASSWORD: ${DB_PASSWORD}
+        # Доступ снаружи (DBeaver, psql) только с этого компьютера. Если порт 5432 занят, укажите DB_PORT в .env
         ports:
-            - "${DB_PORT:-5432}:5432"
+            - "127.0.0.1:${DB_PORT:-5432}:5432"
         volumes:
             - postgres_data:/var/lib/postgresql/data
         healthcheck:
@@ -14,10 +34,12 @@ services:
             interval: 30s
             timeout: 10s
             retries: 5
+        restart: unless-stopped
     redis:
-        image: redis:latest
+        image: redis:7
+        # Доступ снаружи только с этого компьютера (Redis без пароля)
         ports:
-            - "${REDIS_PORT:-6379}:6379"
+            - "127.0.0.1:${REDIS_PORT:-6379}:6379"
         healthcheck:
             test: ["CMD", "redis-cli", "ping"]
             interval: 10s
@@ -25,52 +47,19 @@ services:
             retries: 5
         restart: unless-stopped
     celery_worker:
-        build: .
+        <<: *app
         command: celery -A config worker --loglevel=${CELERY_LOG_LEVEL:-INFO}
-        environment:
-            - SECRET_KEY=${SECRET_KEY}
-            - DB_NAME=${DB_NAME}
-            - DB_USER=${DB_USER}
-            - DB_PASSWORD=${DB_PASSWORD}
-            - DJANGO_SETTINGS_MODULE=config.settings
-            - CELERY_BROKER_URL=redis://redis/${CELERY_BROKER_DB}
-            - CELERY_RESULT_BACKEND=redis://redis/${CELERY_RESULT_DB}
-            - TG_BOT_ACCESS=${TG_BOT_ACCESS}
-        depends_on:
-            db:
-                condition: service_healthy
-            redis:
-                condition: service_healthy
         restart: unless-stopped
     celery_beat:
-        build: .
+        <<: *app
         command: celery -A config beat --loglevel=${CELERY_LOG_LEVEL:-INFO}
-        environment:
-            - SECRET_KEY=${SECRET_KEY}
-            - DJANGO_SETTINGS_MODULE=config.settings
-            - CELERY_BROKER_URL=redis://redis/${CELERY_BROKER_DB}
-            - CELERY_RESULT_BACKEND=redis://redis/${CELERY_RESULT_DB}
-        depends_on:
-            db:
-                condition: service_healthy
-            redis:
-                condition: service_healthy
         restart: unless-stopped
     web:
-        build: .
-        env_file:
-            - .env
+        <<: *app
         volumes:
             - .:/app
-            - static_volume:/app/static
-            - media_volume:/app/media
         ports:
-            - "8000:8000"
-        depends_on:
-            db:
-                condition: service_healthy
-            redis:
-                condition: service_healthy
+            - "127.0.0.1:8000:8000"
         command: >
             bash -c "
                 python manage.py collectstatic --noinput &&
@@ -78,5 +67,3 @@ services:
                 python manage.py runserver 0.0.0.0:8000"
 volumes:
     postgres_data:
-    static_volume:
-    media_volume:

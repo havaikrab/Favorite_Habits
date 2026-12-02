@@ -77,7 +77,7 @@
         "place": "place_6",
         "action": "action_6",
         "is_pleasant": false,
-        "related_habit": 2,
+        "related_habit": 3,
         "reward": null,
         "time_needed": 60,
         "is_public": true
