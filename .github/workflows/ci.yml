@@ -1,0 +1,166 @@
+name: Favorite Habits CI
+
+on: [push, pull_request]
+
+# Задания получают доступ только на чтение содержимого репозитория
+permissions:
+    contents: read
+
+jobs:
+    lint:
+        runs-on: ubuntu-latest
+        steps:
+            - name: Check Out Code
+              uses: actions/checkout@v4
+
+            - name: Set Up Python
+              uses: actions/setup-python@v5
+              with:
+                  python-version: '3.13'
+
+            # Версии соответствуют ограничениям в группе lint файла pyproject.toml
+            - name: Install Dependencies
+              run: pip install "flake8>=7.3.0,<8" "black>=26.5.1,<27" "isort>=8.0.1,<9"
+
+            - name: Run Flake8
+              run: flake8 .
+
+            - name: Check Formatting With Black
+              run: black --check .
+
+            - name: Check Imports Order With Isort
+              run: isort --check .
+
+    test:
+        needs: lint
+        runs-on: ubuntu-latest
+        services:
+            redis:
+                image: redis:7
+                ports:
+                  - 6379:6379
+                options: >-
+                  --health-cmd "redis-cli ping"
+                  --health-interval 10s
+                  --health-timeout 5s
+                  --health-retries 5
+            db:
+                image: postgres:16
+                env:
+                    POSTGRES_DB: test_db
+                    POSTGRES_USER: test_user
+                    POSTGRES_PASSWORD: test_password
+                ports:
+                  - 5432:5432
+                options: >-
+                  --health-cmd "pg_isready -U test_user"
+                  --health-interval 10s
+                  --health-timeout 5s
+                  --health-retries 5
+        steps:
+          - name: Check Out Code
+            uses: actions/checkout@v4
+
+          - name: Install Poetry
+            run: pip install poetry
+
+          - name: Set Up Python
+            uses: actions/setup-python@v5
+            with:
+                python-version: '3.13'
+                cache: 'poetry'
+
+          - name: Install Dependencies
+            run: poetry install --no-root
+
+          - name: Create .env For Tests
+            run: |
+                echo "TEST_MODE=True" >> .env
+
+          - name: Run Migrations
+            run: poetry run python manage.py migrate
+
+          - name: Run Tests
+            run: poetry run python manage.py test
+            env:
+                TEST_MODE: True
+
+    # Образ собирается при каждом запуске, чтобы ошибки в Dockerfile обнаруживались сразу,
+    # а в Docker Hub отправляется только при push в ветку main
+    build:
+        needs: test
+        runs-on: ubuntu-latest
+        env:
+            PUSH_IMAGE: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+        steps:
+          - name: Check Out Code
+            uses: actions/checkout@v4
+
+          - name: Build Docker Image
+            run: docker build -t favorite-habits:${{ github.sha }} .
+
+          - name: Log In To Docker Hub
+            if: env.PUSH_IMAGE == 'true'
+            env:
+                DOCKER_HUB_USERNAME: ${{ secrets.DOCKER_HUB_USERNAME }}
+                DOCKER_HUB_ACCESS_TOKEN: ${{ secrets.DOCKER_HUB_ACCESS_TOKEN }}
+            run: echo "$DOCKER_HUB_ACCESS_TOKEN" | docker login -u "$DOCKER_HUB_USERNAME" --password-stdin
+
+          - name: Push Docker Image To Docker Hub
+            if: env.PUSH_IMAGE == 'true'
+            env:
+                IMAGE_NAME: ${{ secrets.DOCKER_HUB_USERNAME }}/favorite-habits:${{ github.sha }}
+            run: |
+                docker tag favorite-habits:${{ github.sha }} "$IMAGE_NAME"
+                docker push "$IMAGE_NAME"
+
+    # Деплой выполняется только при push в ветку main и только если в настройках репозитория
+    # (Settings - Secrets and variables - Actions - Variables) создана переменная DEPLOY_ENABLED со значением true.
+    # Без этой переменной задание пропускается, поэтому при отсутствии сервера цепочка не падает.
+    deploy:
+        needs: build
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.DEPLOY_ENABLED == 'true'
+        runs-on: ubuntu-latest
+        # Два деплоя не должны выполняться одновременно
+        concurrency:
+            group: deploy
+            cancel-in-progress: false
+        env:
+            SSH_TARGET: ${{ secrets.SSH_USER }}@${{ secrets.SERVER_IP }}
+        steps:
+          - name: Check Out Code
+            uses: actions/checkout@v4
+
+          # SSH_KEY - закрытый ключ, которым GitHub подтверждает серверу, кто подключается
+          - name: Set Up SSH
+            uses: webfactory/ssh-agent@v0.10.0
+            with:
+                ssh-private-key: ${{ secrets.SSH_KEY }}
+
+          # SSH_KNOWN_HOSTS - отпечаток сервера, которым GitHub проверяет, что подключается именно к вашему серверу
+          # Значение получают командой: ssh-keyscan -t ed25519 <IP-адрес сервера>
+          - name: Trust Server Key
+            env:
+                SSH_KNOWN_HOSTS: ${{ secrets.SSH_KNOWN_HOSTS }}
+            run: |
+                mkdir -p ~/.ssh
+                echo "$SSH_KNOWN_HOSTS" >> ~/.ssh/known_hosts
+
+          # Файлы окружения (.env) не копируются: они лежат на сервере в папке favorite-habits и содержат секреты
+          - name: Copy Deploy Files To Server
+            run: scp -o StrictHostKeyChecking=yes -r deploy/docker-compose.yml deploy/nginx "${SSH_TARGET}:favorite-habits/"
+
+          - name: Deploy To Server
+            env:
+                IMAGE_NAME: ${{ secrets.DOCKER_HUB_USERNAME }}/favorite-habits:${{ github.sha }}
+            run: |
+                ssh -o StrictHostKeyChecking=yes "$SSH_TARGET" bash -s "$IMAGE_NAME" << 'EOF'
+                    set -e
+                    cd favorite-habits
+                    sed -i '/^IMAGE_NAME=/d' .env
+                    echo "IMAGE_NAME=$1" >> .env
+                    docker pull "$1"
+                    docker compose up -d --remove-orphans
+                    docker compose exec -T nginx nginx -s reload
+                    docker image prune -f
+                EOF
